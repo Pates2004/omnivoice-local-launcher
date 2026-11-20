@@ -205,6 +205,16 @@ start.bat -SelfTest
 The web launcher uses Gradio. wxPython belongs to the separate OmniSonic
 desktop application and is not installed here.
 
+Playback happens in the browser, not in the Python launcher. For virtual cables
+or separate speakers, choose the browser's output in Windows Volume Mixer
+(or its own output controls if available). This affects the browser audio
+session; it does not change the launcher's model or microphone.
+
+Checkpoints with a bundled `audio_tokenizer/` still use it. If that directory
+is absent, the bundled engine now uses the official
+[`bosonai/higgs-audio-v2-tokenizer`](https://huggingface.co/bosonai/higgs-audio-v2-tokenizer),
+matching OmniVoice upstream.
+
 The bundled engine's opt-in `generate(normalize_text=True, language="pl")`
 supports lightweight standalone-integer normalization through `num2words`,
 including Polish and English. Basic conversion preserves compound numeric forms

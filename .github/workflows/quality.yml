@@ -30,6 +30,8 @@ jobs:
         run: python -m unittest -v tests.test_materials
       - name: Test voice cloning and long reference transcription
         run: python -m unittest discover -s tests -p test_demo_reference.py -v
+      - name: Test official tokenizer resolution and single-waveform denoising
+        run: python -m unittest -v tests.test_audio_tokenizer tests.test_denoise_processor
       - name: Test generated audio and preset validation
         run: python -m unittest discover -s tests -p test_inference_validation.py -v
       - name: Test batched inputs and text normalization

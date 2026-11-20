@@ -416,16 +416,18 @@ class SpeechDenoisingProcessor:
 
     @torch.inference_mode()
     def process(self, waveform: torch.Tensor, sample_rate: int) -> torch.Tensor:
-        return self.process_batch([waveform], [sample_rate])[0]
+        return self.process_batch(torch.unsqueeze(waveform, dim=0), [sample_rate])[0]
 
     @torch.inference_mode()
     def process_batch(
         self,
-        waveforms: Sequence[torch.Tensor] | torch.Tensor,
+        waveforms: torch.Tensor,
         sample_rates: Optional[Sequence[int]] = None,
         expected_lengths: Optional[Sequence[int]] = None,
     ) -> List[torch.Tensor]:
         if expected_lengths is None:
+            if sample_rates is None:
+                raise ValueError("sample_rates is required when expected_lengths is omitted")
             expected_lengths: list[int] = []
             for waveform, sample_rate in zip(waveforms, sample_rates, strict=True):
                 duration_seconds = waveform.shape[-1] / float(sample_rate)

@@ -7,7 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from omnivoice.accelerator import detect_accelerator, validate_accelerator
+from omnivoice.accelerator import (
+    AcceleratorUnavailable,
+    DeviceChoiceRequired,
+    detect_accelerator,
+    validate_accelerator,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +45,7 @@ class FakeDeviceApi:
     def get_device_name(self, _index):
         return self.name
 
-    def synchronize(self):
+    def synchronize(self, device=None):
         self.synchronized = True
 
 
@@ -80,7 +85,7 @@ def test_backend_detection_and_tensor_validation(runtime, backend, device):
 
 
 def test_runtime_build_mismatch_is_rejected():
-    with pytest.raises(RuntimeError, match="Expected rocm"):
+    with pytest.raises(RuntimeError, match="not a valid AMD ROCm"):
         validate_accelerator("rocm", FakeTorch(cuda="13.0"))
 
 
@@ -91,9 +96,26 @@ def test_xpu_build_without_intel_gpu_is_not_a_cpu_build():
         validate_accelerator("cpu", runtime)
 
 
+def test_intel_selection_uses_the_second_device_in_pytorch_if_requested():
+    torch = FakeTorch(xpu=True)
+    torch.xpu.device_count = lambda: 2
+    torch.xpu.get_device_name = ["Intel Arc A770", "Intel Arc A380"].__getitem__
+    result = validate_accelerator("xpu", torch, choose_device=True, name="Intel(R) Arc(TM) A380")
+    assert (result.device, result.name) == ("xpu:1", "Intel Arc A380")
+    with pytest.raises(DeviceChoiceRequired):
+        validate_accelerator("xpu", torch, choose_device=True, name="Intel Arc A580")
+    with pytest.raises(DeviceChoiceRequired):
+        validate_accelerator(
+            "xpu", torch, choose_device=True, name="Intel Arc A770", device="xpu:1"
+        )
+    torch.xpu.available = False
+    with pytest.raises(AcceleratorUnavailable, match="No xpu device"):
+        validate_accelerator("xpu", torch, choose_device=True)
+
+
 def test_backend_matrix_is_complete_and_pyproject_is_backend_neutral():
     matrix = json.loads((ROOT / "installer_backends.json").read_text(encoding="utf-8"))
-    assert set(matrix["profiles"]) == {"cuda", "rocm", "xpu", "cpu"}
+    assert set(matrix["profiles"]) == {"cuda", "cuda_legacy", "rocm", "xpu", "cpu"}
     assert matrix["profiles"]["rocm"]["python_min"] == "3.12"
     assert matrix["profiles"]["xpu"]["index_url"].endswith("/whl/xpu")
 

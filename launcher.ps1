@@ -11,7 +11,8 @@ param(
     [switch]$NoBrowser,
     [switch]$BootstrapOnly,
     [switch]$InstallOnly,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [switch]$HardwareOnly
 )
 
 $ModeWasExplicit = $PSBoundParameters.ContainsKey("Mode")
@@ -25,7 +26,6 @@ $PortableDir = Join-Path $ProjectRoot "env"
 $VenvDir = Join-Path $ProjectRoot "venv"
 $WorkDir = Join-Path $ProjectRoot ".launcher"
 $ModeFile = Join-Path $WorkDir "python-mode.txt"
-$BackendFile = Join-Path $WorkDir "backend.txt"
 $BackendMatrixPath = Join-Path $ProjectRoot "installer_backends.json"
 $RuntimeRequirementsPath = Join-Path $ProjectRoot "requirements-launcher.txt"
 $PythonVersion = "3.12.10"
@@ -33,6 +33,9 @@ $PythonArchiveUrl = "https://api.nuget.org/v3-flatcontainer/python/$PythonVersio
 $PythonArchiveSha256 = "0EB85C2DFCCCCF1B17352DE4C397F69194035B7D37149EACC16F1147D93DE3B8"
 $LauncherRevision = 8
 $script:LastRuntimeError = ""
+$script:SelectedAdapterName = ''
+$script:SelectedRuntimeChoice = $null
+$script:ValidatedAccelerator = $null
 
 function Write-Step {
     param([string]$Message)
@@ -43,6 +46,8 @@ function Write-WarningMessage {
     param([string]$Message)
     Write-Host "[WARNING] $Message" -ForegroundColor Yellow
 }
+
+function Show-LauncherConsole { }
 
 function Assert-ProjectChildPath {
     param([string]$Path)
@@ -576,7 +581,7 @@ function Get-BackendMatrix {
     if ($matrix.schema_version -ne 1) {
         throw "Unsupported backend matrix schema: $($matrix.schema_version)"
     }
-    foreach ($name in @("cuda", "rocm", "xpu", "cpu")) {
+    foreach ($name in @("cuda", "cuda_legacy", "rocm", "xpu", "cpu")) {
         if ($null -eq $matrix.profiles.PSObject.Properties[$name]) {
             throw "Backend matrix does not define '$name'."
         }
@@ -622,16 +627,15 @@ function Get-ProfileFingerprint {
 function Get-VideoControllers {
     try {
         return @(Get-CimInstance Win32_VideoController -ErrorAction Stop |
-            Select-Object Name, PNPDeviceID)
+            Select-Object Name, PNPDeviceID, DriverVersion, InstalledDisplayDrivers, ConfigManagerErrorCode)
     }
     catch {
         try {
             return @(Get-WmiObject Win32_VideoController -ErrorAction Stop |
-                Select-Object Name, PNPDeviceID)
+                Select-Object Name, PNPDeviceID, DriverVersion, InstalledDisplayDrivers, ConfigManagerErrorCode)
         }
         catch {
-            Write-WarningMessage "Windows GPU inventory could not be read; CPU will be used in Auto mode."
-            return @()
+            throw "Windows GPU inventory could not be read. No runtime was changed. / Nie mozna odczytac listy kart graficznych."
         }
     }
 }
@@ -650,61 +654,202 @@ function Get-ProcessorName {
     }
 }
 
-function Test-ProfileHardwareName {
-    param([object]$Profile, [string]$Name)
-    foreach ($pattern in @($Profile.supported_hardware_patterns)) {
+function ConvertTo-HardwareMatchName {
+    param([string]$Name)
+    # Driver names can include "(TM)", "(R)", real trademark characters, or
+    # multiple spaces. Keep model tokens and vendor IDs intact.
+    return (($Name -replace '\(\s*(?:TM|R)\s*\)|[\u2122\u00AE]', ' ') -replace '\s+', ' ').Trim()
+}
+
+function Test-HardwarePatterns {
+    param([object[]]$Patterns, [string]$Name)
+    foreach ($pattern in $Patterns) {
         if ($Name -match $pattern) { return $true }
     }
     return $false
 }
 
+function Get-LauncherProperty {
+    param([object]$Object, [string]$Key)
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Key]
+    if ($property) { return $property.Value }
+    return $null
+}
+
 function Get-HardwareInventory {
-    param([object[]]$Controllers, [string]$ProcessorName, [object]$Matrix)
+    param([object[]]$Controllers, [string]$ProcessorName, [object]$Matrix, [hashtable]$NvidiaCapabilities = @{})
     $items = @()
     foreach ($controller in @($Controllers)) {
+        if ($null -eq $controller) { continue }
         $name = [string]$controller.Name
         $pnp = [string]$controller.PNPDeviceID
+        $matchName = ConvertTo-HardwareMatchName $name
         $vendor = "other"
         $backend = "cpu"
-        if ($name -match "NVIDIA" -or $pnp -match "VEN_10DE") {
-            $vendor = "nvidia"; $backend = "cuda"
+        $pci = [regex]::Match($pnp, '(?i)^PCI\\VEN_([0-9a-f]{4})(?=&|$)')
+        if ($pci.Success) {
+            # A PCI vendor is more specific than text in the driver name.
+            switch ($pci.Groups[1].Value.ToUpperInvariant()) {
+                '10DE' { $vendor = 'nvidia'; $backend = 'cuda' }
+                '1002' { $vendor = 'amd'; $backend = 'rocm' }
+                '8086' { $vendor = 'intel'; $backend = 'xpu' }
+            }
         }
-        elseif ($name -match "AMD|Radeon" -or $pnp -match "VEN_1002") {
-            $vendor = "amd"; $backend = "rocm"
+        elseif ($matchName -match '\bNVIDIA\b') { $vendor = 'nvidia'; $backend = 'cuda' }
+        elseif ($matchName -match '\b(?:AMD|Radeon)\b') { $vendor = 'amd'; $backend = 'rocm' }
+        elseif ($matchName -match '\bIntel\b') { $vendor = 'intel'; $backend = 'xpu' }
+
+        $deviceError = Get-LauncherProperty $controller 'ConfigManagerErrorCode'
+        $drivers = @(Get-LauncherProperty $controller 'InstalledDisplayDrivers') -join ','
+        $fallback = ($drivers -match '\bBasicDisplay(?:\.sys)?\b') -or
+            ($matchName -match '(?:Microsoft (?:Basic|Remote) Display Adapter|Podstawowa karta graficzna Microsoft)')
+        $supported = $false
+        $reason = 'vendor'
+        $profileKey = $backend
+        $cudaTooOld = $false
+        if ($backend -eq 'cuda') {
+            if ($NvidiaCapabilities.ContainsKey($matchName)) {
+                $capability = $NvidiaCapabilities[$matchName]
+                $cudaTooOld = $capability -lt [version]'5.0'
+                if (-not $cudaTooOld -and $capability -lt [version]'7.5') { $profileKey = 'cuda_legacy' }
+            }
+            elseif ($matchName -match '\b(?:GTX\s+(?:9\d\d|10\d\d)M?|V100|Titan\s+(?:V|Xp))\b') {
+                # Known legacy families when the driver cannot answer the query.
+                $profileKey = 'cuda_legacy'
+            }
         }
-        elseif ($name -match "Intel" -or $pnp -match "VEN_8086") {
-            $vendor = "intel"; $backend = "xpu"
+        $profile = Get-BackendProfile $Matrix $profileKey
+        if ($null -ne $deviceError -and $deviceError -ne 0) { $reason = 'device-error' }
+        elseif ($fallback) { $reason = 'fallback-driver' }
+        elseif ($cudaTooOld) { $reason = 'model' }
+        elseif ($backend -ne 'cpu') {
+            $supported = $backend -eq 'cuda' -or
+                (Test-HardwarePatterns @($profile.supported_hardware_patterns) $matchName)
+            # A Ryzen APU may report only "AMD Radeon Graphics". Its processor
+            # name is not evidence that an unrelated discrete Radeon works.
+            if (-not $supported -and $backend -eq 'rocm' -and
+                $matchName -match '^(?:AMD )?Radeon Graphics$') {
+                $processors = $profile.PSObject.Properties['integrated_processor_patterns']
+                if ($processors) {
+                    $supported = Test-HardwarePatterns @($processors.Value) (ConvertTo-HardwareMatchName $ProcessorName)
+                }
+            }
+            $reason = if ($supported) { 'candidate' } else { 'model' }
         }
-        $profile = Get-BackendProfile $Matrix $backend
-        $matchText = "$name $ProcessorName"
-        $supported = $backend -eq "cuda" -or (
-            $backend -ne "cpu" -and (Test-ProfileHardwareName $profile $matchText)
-        )
         $items += [pscustomobject]@{
             Name = $name
             PNPDeviceID = $pnp
             Vendor = $vendor
             Backend = $backend
+            ProfileKey = $profileKey
             Supported = [bool]$supported
+            Reason = $reason
+            DeviceError = $deviceError
+            DriverVersion = [string](Get-LauncherProperty $controller 'DriverVersion')
+            MinimumBuild = [int]$profile.windows_min_build
         }
     }
     return $items
 }
 
-function Get-HardwareBackend {
+function Get-NvidiaCapabilities {
+    param([object[]]$Controllers)
+    if (-not @($Controllers | Where-Object { $_ -and ($_.Name -match '\bNVIDIA\b' -or $_.PNPDeviceID -match '^PCI\\VEN_10DE&') }).Count) {
+        return @{}
+    }
+    # Optional vendor information; discovery must not install a tool or require
+    # nvidia-smi on PATH. Query through a bounded, owned child.
+    $executable = Join-Path ([Environment]::SystemDirectory) 'nvidia-smi.exe'
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+        $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+        $executable = Join-Path $programFiles 'NVIDIA Corporation\NVSMI\nvidia-smi.exe'
+        if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { return @{} }
+    }
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo.FileName = $executable
+    $process.StartInfo.Arguments = '--query-gpu=name,compute_cap --format=csv,noheader,nounits'
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.CreateNoWindow = $true
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.RedirectStandardError = $true
+    $capabilities = @{}
+    try {
+        if (-not $process.Start()) { return @{} }
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(3000)) {
+            try { $process.Kill() } catch [InvalidOperationException] {}
+            return @{}
+        }
+        if ($process.ExitCode -ne 0 -or -not $stdout.Wait(250) -or -not $stderr.Wait(250)) { return @{} }
+        foreach ($line in $stdout.Result -split '\r?\n') {
+            if ($line -match '^\s*(.+?),\s*(\d+\.\d+)\s*$') {
+                $name = ConvertTo-HardwareMatchName $Matches[1]
+                $capabilities[$name] = [version]$Matches[2]
+            }
+        }
+        return $capabilities
+    }
+    catch {
+        # The installed runtime is the final authority when the driver cannot answer.
+        return @{}
+    }
+    finally { $process.Dispose() }
+}
+
+function Get-EligibleAccelerators {
     param(
-        [object[]]$Inventory,
-        [object]$Matrix,
+        [object[]]$Inventory, [object]$Matrix,
         [int]$WindowsBuild = [Environment]::OSVersion.Version.Build
     )
-    foreach ($candidate in @("cuda", "rocm", "xpu")) {
-        $profile = Get-BackendProfile $Matrix $candidate
-        if ($WindowsBuild -lt [int]$profile.windows_min_build) { continue }
-        if (@($Inventory | Where-Object {
-            $_.Backend -eq $candidate -and $_.Supported
-        }).Count -gt 0) { return $candidate }
+    return @($Inventory | Where-Object {
+        $_ -and $_.Supported -and
+            $WindowsBuild -ge [int](Get-BackendProfile $Matrix $_.ProfileKey).windows_min_build
+    } | Sort-Object Name, PNPDeviceID)
+}
+
+function New-CpuAccelerator {
+    return [pscustomobject]@{ Name='CPU'; Backend='cpu'; ProfileKey='cpu'; PNPDeviceID='' }
+}
+
+function Read-AcceleratorMenuIndex {
+    param([string]$Prompt, [int]$Count)
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $answer = Read-Host $Prompt
+        if ([string]::IsNullOrWhiteSpace($answer) -or $answer -eq '0') { return -1 }
+        $number = 0
+        if ([int]::TryParse($answer, [ref]$number) -and $number -ge 1 -and $number -le $Count) {
+            return $number - 1
+        }
+        Write-WarningMessage 'Invalid selection. / Nieprawidlowy wybor.'
     }
-    return "cpu"
+    return -1
+}
+
+function Select-StartupAccelerator {
+    param([object[]]$Candidates, [object]$Matrix, [string]$RequestedBackend, [switch]$DetectOnly)
+    if ($RequestedBackend -eq 'cpu') { return New-CpuAccelerator }
+    $options = @($Candidates | Where-Object { $_ -and ($RequestedBackend -eq 'auto' -or $_.Backend -eq $RequestedBackend) })
+    if ($options.Count -eq 0) {
+        if ($RequestedBackend -eq 'auto') { return New-CpuAccelerator }
+        throw "No eligible GPU for $RequestedBackend was detected. No packages were installed. / Nie wykryto pasujacej karty."
+    }
+    if ($options.Count -eq 1) { return $options[0] }
+    Show-LauncherConsole
+    Write-Host 'Choose a graphics device / Wybierz karte graficzna:'
+    for ($index = 0; $index -lt $options.Count; $index++) {
+        $option = $options[$index]
+        $profile = Get-BackendProfile $Matrix $option.ProfileKey
+        $instance = if (@($options | Where-Object { $_.Name -eq $option.Name }).Count -gt 1) {
+            " - $($option.PNPDeviceID)"
+        } else { '' }
+        Write-Host "[$($index+1)] $($option.Name) ($($profile.display_name))$instance"
+    }
+    if ($DetectOnly) { return $null }
+    $choice = Read-AcceleratorMenuIndex 'Number, or 0 to cancel / Numer lub 0, aby anulowac' $options.Count
+    if ($choice -lt 0) { return $null }
+    return $options[$choice]
 }
 
 function Get-HardwareFingerprint {
@@ -719,8 +864,7 @@ function Resolve-RequestedBackend {
     param(
         [bool]$CliExplicit,
         [string]$CliValue,
-        [string]$EnvironmentValue,
-        [string]$SavedValue
+        [string]$EnvironmentValue
     )
     $allowed = @("auto", "cuda", "rocm", "xpu", "cpu")
     if ($CliExplicit) { return $CliValue.ToLowerInvariant() }
@@ -730,10 +874,6 @@ function Resolve-RequestedBackend {
             throw "OMNIVOICE_BACKEND must be one of: auto, cuda, rocm, xpu, cpu."
         }
         return $environmentBackend
-    }
-    if (-not [string]::IsNullOrWhiteSpace($SavedValue)) {
-        $savedBackend = $SavedValue.Trim().ToLowerInvariant()
-        if ($savedBackend -in $allowed) { return $savedBackend }
     }
     return "auto"
 }
@@ -746,12 +886,6 @@ function Get-SavedText {
         return $value.Trim()
     }
     return ""
-}
-
-function Save-BackendPreference {
-    param([string]$RequestedBackend)
-    New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
-    $RequestedBackend | Set-Content -LiteralPath $BackendFile -Encoding ASCII
 }
 
 function Test-CompatiblePython {
@@ -768,7 +902,7 @@ function Test-CompatiblePython {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = -1
         $probe = Invoke-TimedPythonProbe $Python @('-I', '-X', 'utf8', '-c',
-            "import sys; lo=tuple(map(int, sys.argv[1].split('.'))); hi=tuple(map(int, sys.argv[2].split('.'))); raise SystemExit(0 if lo <= sys.version_info[:2] < hi and sys.maxsize > 2**32 else 1)",
+            "import sys, sysconfig; lo=tuple(map(int, sys.argv[1].split('.'))); hi=tuple(map(int, sys.argv[2].split('.'))); raise SystemExit(0 if lo <= sys.version_info[:2] < hi and sysconfig.get_platform() == 'win-amd64' else 1)",
             $minimum, $maximum) 'Python compatibility check' $DiscoveryTimeoutSeconds
         return $probe.ExitCode -eq 0
     }
@@ -1099,29 +1233,82 @@ function Install-PythonBootstrapTransaction {
     }
 }
 
+function New-AcceleratorUnavailableError {
+    param([string]$Message)
+    $errorRecord = New-Object InvalidOperationException($Message)
+    $errorRecord.Data['LauncherAcceleratorUnavailable'] = $true
+    return $errorRecord
+}
+
+function Test-AcceleratorUnavailableError {
+    param([Exception]$Exception)
+    while ($null -ne $Exception) {
+        if ($Exception.Data['LauncherAcceleratorUnavailable']) { return $true }
+        $Exception = $Exception.InnerException
+    }
+    return $false
+}
+
 function Invoke-AcceleratorProbe {
-    param([string]$Python, [string]$ExpectedBackend)
+    param([string]$Python, [string]$ExpectedBackend, [object]$Profile = $null)
     $probeScript = Join-Path $ProjectRoot "omnivoice\accelerator.py"
+    $baseArguments = @('-I', '-B', '-X', 'utf8', $probeScript, '--validate', $ExpectedBackend,
+        '--requirements', $RuntimeRequirementsPath, '--json')
+    if ($Profile) {
+        $baseArguments += @('--torch-version', [string]$Profile.torch_version,
+            '--torchaudio-version', [string]$Profile.torchaudio_version)
+    }
     $previousErrorAction = $ErrorActionPreference
     try {
-        # Windows PowerShell 5.1 wraps native stderr warnings in ErrorRecords.
-        # A warning must not abort parsing the probe's JSON result and exit code.
         $ErrorActionPreference = 'Continue'
-        $probe = Invoke-TimedPythonProbe $Python @('-I', '-X', 'utf8', $probeScript,
-            '--validate', $ExpectedBackend, '--requirements', $RuntimeRequirementsPath, '--json') 'Accelerator validation' $ProbeTimeoutSeconds
-        $output = @($probe.Output) + @($probe.Errors)
-        $exitCode = $probe.ExitCode
-    } finally { $ErrorActionPreference = $previousErrorAction }
-    $textOutput = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
-    $jsonLine = $output | ForEach-Object { $_.ToString() } |
-        Where-Object { $_.Trim().StartsWith("{") } | Select-Object -Last 1
-    if (-not $jsonLine) { throw "Accelerator validation returned no diagnostics. $textOutput" }
-    try { $result = $jsonLine | ConvertFrom-Json }
-    catch { throw "Accelerator validation returned invalid diagnostics. $textOutput" }
-    if ($exitCode -ne 0 -or -not $result.ok) {
-        throw "Accelerator validation failed: $($result.error)"
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            $arguments = @($baseArguments)
+            if ($ExpectedBackend -ne 'cpu' -and $script:SelectedAdapterName) {
+                $arguments += '--choose-device'
+                if ($script:SelectedRuntimeChoice) {
+                    $arguments += @('--device', $script:SelectedRuntimeChoice.device,
+                        "--device-name=$($script:SelectedRuntimeChoice.name)")
+                } else {
+                    $arguments += "--device-name=$script:SelectedAdapterName"
+                }
+            }
+            $probe = Invoke-TimedPythonProbe $Python $arguments 'Accelerator validation' $ProbeTimeoutSeconds
+            $output = @($probe.Output) + @($probe.Errors)
+            $jsonLine = $output | ForEach-Object { $_.ToString() } |
+                Where-Object { $_.Trim().StartsWith("{") } | Select-Object -Last 1
+            if (-not $jsonLine) {
+                if ($ExpectedBackend -ne 'cpu' -and $probe.ExitCode -lt 0) {
+                    throw (New-AcceleratorUnavailableError "The GPU probe exited in native code (exit $($probe.ExitCode)). $($output -join [Environment]::NewLine)")
+                }
+                throw "Accelerator validation returned no diagnostics (exit $($probe.ExitCode)). $($output -join [Environment]::NewLine)"
+            }
+            try { $result = $jsonLine | ConvertFrom-Json -ErrorAction Stop }
+            catch { throw "Accelerator validation returned invalid diagnostics. $($output -join [Environment]::NewLine)" }
+            if ($probe.ExitCode -eq 0 -and $result.ok) {
+                $script:ValidatedAccelerator = $result
+                return $result
+            }
+            if ($result.PSObject.Properties['devices']) {
+                $devices = @($result.devices)
+                Show-LauncherConsole
+                Write-Host "Windows selection / Wybor z Windows: $script:SelectedAdapterName"
+                Write-Host 'Choose the exact device visible in PyTorch / Wybierz urzadzenie widoczne w PyTorch:'
+                for ($index = 0; $index -lt $devices.Count; $index++) {
+                    Write-Host "[$($index+1)] $($devices[$index].name) ($($devices[$index].device))"
+                }
+                $choice = Read-AcceleratorMenuIndex 'Number, or 0 to cancel / Numer lub 0, aby anulowac' $devices.Count
+                if ($choice -lt 0) { throw (New-Object OperationCanceledException('GPU selection cancelled. / Wybor GPU anulowano.')) }
+                $script:SelectedRuntimeChoice = $devices[$choice]
+                continue
+            }
+            if ($result.PSObject.Properties['accelerator_unavailable'] -and $result.accelerator_unavailable) {
+                throw (New-AcceleratorUnavailableError "GPU validation failed: $($result.error)")
+            }
+            throw "Accelerator validation failed: $($result.error)"
+        }
+        throw (New-AcceleratorUnavailableError 'The visible GPU list changed repeatedly during validation.')
     }
-    return $result
+    finally { $ErrorActionPreference = $previousErrorAction }
 }
 
 function Test-ReadyMarkerData {
@@ -1267,20 +1454,25 @@ function Test-Runtime {
             $Quick = $false
         }
         if (-not $Quick) {
-            Invoke-QuietRuntimeCheck $Python @('-E', '-s', '-c',
-                'import accelerate, gradio, librosa, numpy, pydub, soundfile, tensorboardX, torch, torchaudio, transformers, webdataset; import omnivoice') `
-                'One or more OmniVoice runtime imports failed'
             Invoke-QuietRuntimeCheck $Python @('-I', '-m', 'pip', 'check') `
                 'pip check found an inconsistent environment'
         }
-        $probe = Invoke-AcceleratorProbe $Python $ExpectedBackend
+        $probe = Invoke-AcceleratorProbe $Python $ExpectedBackend $Profile
+        if (-not $Quick) {
+            Invoke-QuietRuntimeCheck $Python @('-E', '-s', '-c',
+                'import accelerate, gradio, librosa, numpy, pydub, soundfile, tensorboardX, torch, torchaudio, transformers, webdataset; import omnivoice') `
+                'One or more OmniVoice runtime imports failed'
+        }
         if ([string]$probe.torch_version -ne [string]$Profile.torch_version) {
             throw "Installed torch $($probe.torch_version) does not match $($Profile.torch_version)."
         }
         if ([string]$probe.torchaudio_version -ne [string]$Profile.torchaudio_version) {
             throw "Installed torchaudio $($probe.torchaudio_version) does not match $($Profile.torchaudio_version)."
         }
-        if (-not $markerValid -or $entryPointsChecked) {
+        $deviceChanged = $markerValid -and $probe.PSObject.Properties['device'] -and
+            ((Get-LauncherProperty $marker 'device') -ne $probe.device -or
+                (Get-LauncherProperty $marker 'device_name') -ne $probe.name)
+        if (-not $markerValid -or $entryPointsChecked -or $deviceChanged) {
             Write-ReadyMarker $EnvironmentRoot "auto" $ExpectedBackend $Profile `
                 $HardwareFingerprint $Python $probe
         }
@@ -1288,6 +1480,7 @@ function Test-Runtime {
     }
     catch {
         $script:LastRuntimeError = $_.Exception.Message
+        if ((Test-AcceleratorUnavailableError $_.Exception) -or $_.Exception -is [OperationCanceledException]) { throw }
         if ((Test-RuntimeInUseError $_.Exception) -or (Test-UnsafeLauncherPathError $_.Exception) -or (Test-ProbeTimeoutError $_.Exception)) { throw }
         if (Test-PipConfigurationError $_.Exception) { throw }
         return $false
@@ -1378,7 +1571,7 @@ function Install-BackendRuntime {
         "-c", "import accelerate, gradio, librosa, numpy, pydub, soundfile, tensorboardX, torch, torchaudio, transformers, webdataset; import omnivoice"
     ) -Description "Validating the complete OmniVoice web runtime"
     Write-Step "Testing $($Profile.display_name) with a real tensor operation"
-    $probe = Invoke-AcceleratorProbe $Python $SelectedBackend
+    $probe = Invoke-AcceleratorProbe $Python $SelectedBackend $Profile
     if ([string]$probe.torch_version -ne [string]$Profile.torch_version) {
         throw "The PyTorch installer returned $($probe.torch_version), expected $($Profile.torch_version)."
     }
@@ -1414,6 +1607,7 @@ function Install-RuntimeTransaction {
     catch {
         if ((Test-RuntimeInUseError $_.Exception) -or (Test-UnsafeLauncherPathError $_.Exception) -or (Test-ProbeTimeoutError $_.Exception)) { throw }
         if (Test-PipConfigurationError $_.Exception) { throw }
+        if ((Test-AcceleratorUnavailableError $_.Exception) -or $_.Exception -is [OperationCanceledException]) { throw }
         throw "The staged environment was not activated. $($_.Exception.Message)"
     }
     Assert-RuntimeNotInUse @($activeRoot, $stagingRoot, $backupRoot, "$activeRoot.failed")
@@ -1476,24 +1670,46 @@ function Install-RuntimeTransaction {
                 else { 'Runtime activation failed. No previous environment was available to restore.' }
             throw (New-PipConfigurationError "$recoveryState $activationError")
         }
+        if ((Test-AcceleratorUnavailableError $activationException) -or $activationException -is [OperationCanceledException]) { throw $activationException }
         if ($restored) { throw "The previous environment was restored. $activationError" }
         throw "Runtime activation failed. No previous environment was available to restore. $activationError"
     }
 }
 
 function Show-HardwareSummary {
-    param([object[]]$Inventory, [string]$SelectedBackend, [object]$Profile)
+    param(
+        [object[]]$Inventory, [string]$SelectedBackend, [object]$Profile,
+        [string]$RequestedBackend, [string]$RequestSource,
+        [int]$WindowsBuild
+    )
     Write-Step "Detecting hardware..."
-    foreach ($item in @($Inventory)) {
-        $support = if ($item.Supported) { "supported candidate" } else { "not supported by this profile" }
-        Write-Host "  $($item.Name) [$($item.Vendor), $support]"
+    Write-Host "  Windows build: $WindowsBuild; requested / wybrano: $RequestedBackend ($RequestSource)"
+    $adapters = @($Inventory | Where-Object { $null -ne $_ })
+    foreach ($item in $adapters) {
+        $support = switch ($item.Reason) {
+            'candidate' {
+                if ($WindowsBuild -lt $item.MinimumBuild) {
+                    "requires Windows build $($item.MinimumBuild) / wymagany build Windows $($item.MinimumBuild)"
+                } else { 'supported candidate / karta zgodna z lista profilu' }
+            }
+            'device-error' { "Windows device error $($item.DeviceError) / blad urzadzenia $($item.DeviceError)" }
+            'fallback-driver' { 'basic or remote display driver / sterownik podstawowy lub zdalny' }
+            'model' { 'model name not recognized by the profile / nazwa modelu nieznana dla profilu' }
+            default { 'unsupported GPU vendor / nieobslugiwany producent GPU' }
+        }
+        $driver = if ($item.DriverVersion) { "; driver / sterownik: $($item.DriverVersion)" } else { '' }
+        Write-Host "  $($item.Name) [$($item.Vendor), $support$driver]"
     }
-    if (@($Inventory).Count -eq 0) { Write-Host "  No physical video controller was detected." }
+    if ($adapters.Count -eq 0) { Write-Host "  No video controller was detected / Nie wykryto karty graficznej." }
     if ($SelectedBackend -eq "cpu") {
-        Write-WarningMessage "No supported GPU accelerator was selected. OmniVoice will use CPU and generation can be substantially slower."
-        Write-Host "Nie wybrano obslugiwanego akceleratora GPU. OmniVoice uzyje CPU, wiec generowanie moze byc znacznie wolniejsze."
+        if ($RequestedBackend -eq 'cpu') {
+            Write-Step "CPU was requested ($RequestSource). / Tryb CPU wybrano wprost ($RequestSource)."
+        } else {
+            Write-WarningMessage "Auto found no GPU that passed the checks above. / Tryb Auto nie znalazl GPU spelniajacego wymagania powyzej."
+        }
+        Write-Host "OmniVoice will use CPU; generation may be slower. / OmniVoice uzyje CPU; generowanie moze byc wolniejsze."
     }
-    else {
+    elseif ($SelectedBackend) {
         Write-Step "$($Profile.display_name) selected."
         if ($Profile.experimental) {
             Write-WarningMessage "$($Profile.display_name) support is experimental until OmniVoice inference is verified on real hardware."
@@ -1504,48 +1720,48 @@ function Show-HardwareSummary {
 function Install-WithRecoveryChoice {
     param(
         [string]$SelectedMode, [string]$SystemPython, [string]$RequestedBackend,
-        [string]$SelectedBackend, [object]$Matrix, [string]$HardwareFingerprint
+        [string]$SelectedBackend, [object]$Matrix, [string]$HardwareFingerprint,
+        [object]$Selection = $null, [object[]]$Candidates = @(), [Exception]$InitialFailure = $null
     )
-    while ($true) {
-        $profile = Get-BackendProfile $Matrix $SelectedBackend
-        try {
-            $python = Install-RuntimeTransaction $SelectedMode $SystemPython `
-                $RequestedBackend $SelectedBackend $profile $HardwareFingerprint
-            return [pscustomobject]@{
-                Python = $python
-                Backend = $SelectedBackend
-                Profile = $profile
-                RequestedBackend = $RequestedBackend
-            }
+    $profileKey = if ($Selection) { $Selection.ProfileKey } else { $SelectedBackend }
+    $profile = Get-BackendProfile $Matrix $profileKey
+    try {
+        if ($InitialFailure) { throw $InitialFailure }
+        $python = Install-RuntimeTransaction $SelectedMode $SystemPython `
+            $RequestedBackend $SelectedBackend $profile $HardwareFingerprint
+        return [pscustomobject]@{
+            Python = $python
+            Backend = $SelectedBackend
+            Profile = $profile
+            RequestedBackend = $RequestedBackend
         }
-        catch {
-            if ((Test-RuntimeInUseError $_.Exception) -or (Test-UnsafeLauncherPathError $_.Exception) -or (Test-ProbeTimeoutError $_.Exception)) { throw }
-            if (Test-PipConfigurationError $_.Exception) { throw }
-            $details = $_.Exception.Message
-            if ($SelectedBackend -eq "cpu") { throw $details }
-            Write-Host ""
-            Write-Host "[ERROR] $($profile.display_name) could not be activated." -ForegroundColor Red
-            Write-Host "Nie udalo sie uruchomic akceleracji $($profile.display_name)." -ForegroundColor Red
-            Write-WarningMessage "CPU fallback is much slower and will never be selected silently."
-            while ($true) {
-                Write-Host "[1] Retry $($profile.display_name) / Sprobuj ponownie"
-                Write-Host "[2] Use CPU / Uzyj CPU"
-                Write-Host "[3] Show details / Pokaz szczegoly"
-                Write-Host "[4] Abort / Przerwij"
-                $answer = Read-Host "Choice / Wybor [1-4]"
-                if ($answer -eq "1") { break }
-                if ($answer -eq "2") {
-                    $SelectedBackend = "cpu"
-                    $RequestedBackend = "cpu"
-                    break
-                }
-                if ($answer -eq "3") {
-                    Write-Host ""; Write-Host $details -ForegroundColor DarkYellow; Write-Host ""
-                    continue
-                }
-                if ($answer -eq "4") { throw $details }
-            }
+    }
+    catch {
+        if ($SelectedBackend -eq 'cpu' -or $_.Exception -is [OperationCanceledException] -or
+            (Test-RuntimeInUseError $_.Exception) -or (Test-UnsafeLauncherPathError $_.Exception) -or
+            (Test-ProbeTimeoutError $_.Exception) -or (Test-PipConfigurationError $_.Exception)) { throw }
+        $details = $_.Exception.Message
+        Show-LauncherConsole
+        Write-Host ""
+        Write-Host "[ERROR] $($profile.display_name) could not be activated / Nie uruchomiono akceleracji." -ForegroundColor Red
+        Write-Host $details -ForegroundColor DarkYellow
+        # The outer loop rechecks the chosen environment before installing.
+        # Neither declining nor running on CPU writes a default backend.
+        $options = @()
+        if ($Selection) {
+            $options += $Selection
+            $options += @($Candidates | Where-Object { $_ -and -not [object]::ReferenceEquals($_, $Selection) })
         }
+        for ($index = 0; $index -lt $options.Count; $index++) {
+            $label = if ($index -eq 0) { 'Retry / Ponow' } else { 'Use / Uzyj' }
+            $alternative = Get-BackendProfile $Matrix $options[$index].ProfileKey
+            Write-Host "[$($index+1)] $label $($options[$index].Name) ($($alternative.display_name))"
+        }
+        Write-Host "[$($options.Count+1)] Use CPU for this launch / Uzyj CPU przy tym uruchomieniu"
+        $choice = Read-AcceleratorMenuIndex 'Number, or 0 to cancel / Numer lub 0, aby anulowac' ($options.Count+1)
+        if ($choice -lt 0) { throw (New-Object OperationCanceledException('GPU recovery cancelled. / Wybor GPU anulowano.')) }
+        $next = if ($choice -eq $options.Count) { New-CpuAccelerator } else { $options[$choice] }
+        return [pscustomobject]@{ NextSelection = $next }
     }
 }
 
@@ -1595,32 +1811,32 @@ function Invoke-SelfTest {
     $nvidiaInventory = Get-HardwareInventory $nvidia "Test CPU" $matrix
     $amdInventory = Get-HardwareInventory $amd "Test CPU" $matrix
     $intelInventory = Get-HardwareInventory $intel "Intel Core Ultra" $matrix
-    if ((Get-HardwareBackend $nvidiaInventory $matrix 26000) -ne "cuda") { throw "NVIDIA detection test failed." }
-    if ((Get-HardwareBackend $amdInventory $matrix 26000) -ne "rocm") { throw "AMD ROCm detection test failed." }
-    if ((Get-HardwareBackend $intelInventory $matrix 26000) -ne "xpu") { throw "Intel XPU detection test failed." }
-    if ((Get-HardwareBackend @() $matrix 26000) -ne "cpu") { throw "CPU detection test failed." }
-    if ((Get-HardwareBackend $amdInventory $matrix 19045) -ne "cpu") {
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators $nvidiaInventory $matrix 26000) $matrix auto).Backend -ne "cuda") { throw "NVIDIA detection test failed." }
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators $amdInventory $matrix 26000) $matrix auto).Backend -ne "rocm") { throw "AMD ROCm detection test failed." }
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators $intelInventory $matrix 26000) $matrix auto).Backend -ne "xpu") { throw "Intel XPU detection test failed." }
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators @() $matrix 26000) $matrix auto).Backend -ne "cpu") { throw "CPU detection test failed." }
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators $amdInventory $matrix 19045) $matrix auto).Backend -ne "cpu") {
         throw "Native Windows ROCm must not be selected on Windows 10."
     }
-    if ((Get-HardwareBackend $intelInventory $matrix 19045) -ne "cpu") {
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators $intelInventory $matrix 19045) $matrix auto).Backend -ne "cpu") {
         throw "Intel client XPU must not be selected on Windows 10."
     }
-    if ((Get-HardwareBackend (Get-HardwareInventory $oldAmd "Test CPU" $matrix) $matrix 26000) -ne "cpu") {
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators (Get-HardwareInventory $oldAmd "Test CPU" $matrix) $matrix 26000) $matrix auto).Backend -ne "cpu") {
         throw "Unsupported AMD hardware must not select ROCm."
     }
-    if ((Get-HardwareBackend (Get-HardwareInventory $oldIntel "Test CPU" $matrix) $matrix 26000) -ne "cpu") {
+    if ((Select-StartupAccelerator @(Get-EligibleAccelerators (Get-HardwareInventory $oldIntel "Test CPU" $matrix) $matrix 26000) $matrix auto).Backend -ne "cpu") {
         throw "Unsupported Intel hardware must not select XPU."
     }
     $mixed = @($amdInventory) + @($nvidiaInventory) + @($intelInventory)
-    if ((Get-HardwareBackend $mixed $matrix 26000) -ne "cuda") { throw "Multi-GPU priority test failed." }
-    if ((Resolve-RequestedBackend $true "CPU" "rocm" "cuda") -ne "cpu") {
+    if (@(Get-EligibleAccelerators $mixed $matrix 26000).Count -ne 3) { throw "Multi-GPU selection must expose all three devices." }
+    if ((Resolve-RequestedBackend $true "CPU" "rocm") -ne "cpu") {
         throw "CLI backend override priority test failed."
     }
-    if ((Resolve-RequestedBackend $false "Auto" "xpu" "cuda") -ne "xpu") {
+    if ((Resolve-RequestedBackend $false "Auto" "xpu") -ne "xpu") {
         throw "Environment backend override priority test failed."
     }
-    if ((Resolve-RequestedBackend $false "Auto" "" "rocm") -ne "rocm") {
-        throw "Saved backend preference test failed."
+    if ((Resolve-RequestedBackend $false "Auto" "") -ne "auto") {
+        throw "Default Auto test failed."
     }
     $profile = Get-BackendProfile $matrix "cuda"
     $marker = [pscustomobject]@{
@@ -1646,83 +1862,112 @@ function Invoke-SelfTest {
 }
 
 function Invoke-LauncherSession {
+    param([switch]$DetectOnly)
     $matrix = Get-BackendMatrix
-    $controllers = Get-VideoControllers
+    $requestedBackend = Resolve-RequestedBackend $BackendWasExplicit $Backend $env:OMNIVOICE_BACKEND
+    $requestSource = if ($BackendWasExplicit) { '-Backend' }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:OMNIVOICE_BACKEND)) { 'OMNIVOICE_BACKEND' }
+        else { 'default / domyslnie' }
+    try { $controllers = @(Get-VideoControllers) }
+    catch {
+        if ($requestedBackend -ne 'cpu') { throw }
+        Write-WarningMessage $_.Exception.Message
+        $controllers = @()
+    }
     $processorName = Get-ProcessorName
-    $inventory = Get-HardwareInventory $controllers $processorName $matrix
+    $inventory = @(Get-HardwareInventory $controllers $processorName $matrix (Get-NvidiaCapabilities $controllers))
     $hardwareFingerprint = Get-HardwareFingerprint $controllers $processorName
-    $savedBackend = Get-SavedText $BackendFile
-    $requestedBackend = Resolve-RequestedBackend $BackendWasExplicit $Backend `
-        $env:OMNIVOICE_BACKEND $savedBackend
-    $initialRequestedBackend = $requestedBackend
-    $selectedBackend = if ($requestedBackend -eq "auto") {
-        Get-HardwareBackend $inventory $matrix
-    }
-    else { $requestedBackend }
-    $profile = Get-BackendProfile $matrix $selectedBackend
-    if ([Environment]::OSVersion.Version.Build -lt [int]$profile.windows_min_build) {
-        if ($requestedBackend -ne "auto") {
-            throw "$($profile.display_name) requires Windows build $($profile.windows_min_build) or newer."
+    $windowsBuild = [Environment]::OSVersion.Version.Build
+    $candidates = @(Get-EligibleAccelerators $inventory $matrix $windowsBuild)
+    Show-HardwareSummary $inventory '' $null $requestedBackend $requestSource $windowsBuild
+    $selection = Select-StartupAccelerator $candidates $matrix $requestedBackend -DetectOnly:$DetectOnly
+    if ($DetectOnly) {
+        if ($selection) {
+            $profile = Get-BackendProfile $matrix $selection.ProfileKey
+            Write-Step "$($selection.Name) ($($profile.display_name))"
         }
-        $selectedBackend = "cpu"
-        $profile = Get-BackendProfile $matrix "cpu"
-    }
-    Show-HardwareSummary $inventory $selectedBackend $profile
-    if ($requestedBackend -ne "auto" -and $selectedBackend -ne "cpu") {
-        $matchingHardware = @($inventory | Where-Object {
-            $_.Backend -eq $selectedBackend -and $_.Supported
-        })
-        if ($matchingHardware.Count -eq 0) {
-            Write-WarningMessage "$($profile.display_name) was forced without a supported matching GPU. Runtime validation will decide whether it can be used."
-        }
-    }
-    $modeSelection = Resolve-PythonMode $Mode $ModeWasExplicit $profile
-    if ($modeSelection.Mode -eq "Website") { return }
-    $selectedMode = $modeSelection.Mode
-    $systemPython = $modeSelection.SystemPython
-    New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
-    $activeRoot = Get-EnvironmentRootForMode $selectedMode
-    $python = Get-EnvironmentPython $selectedMode $activeRoot
-    if ($BootstrapOnly) {
-        if (-not (Test-CompatiblePython $python $profile -ThrowOnTimeout)) {
-            $python = Install-PythonBootstrapTransaction $selectedMode $systemPython `
-                $profile $activeRoot
-        }
-        $selectedMode | Set-Content -LiteralPath $ModeFile -Encoding ASCII
-        if ($BackendWasExplicit) { Save-BackendPreference $requestedBackend }
-        Write-Host "Bootstrap test completed with $selectedMode Python: $python"
+        Write-Step "Hardware only; the runtime was not tested or changed. / Tylko sprzet; nie zmieniano srodowiska."
         return
     }
-    if (-not (Test-Runtime $python $selectedBackend $profile $hardwareFingerprint $activeRoot -Quick:(-not $InstallOnly))) {
-        if ($script:LastRuntimeError) { Write-Step "Runtime repair required: $script:LastRuntimeError" }
-        $installed = Install-WithRecoveryChoice $selectedMode $systemPython `
-            $requestedBackend $selectedBackend $matrix $hardwareFingerprint
-        $python = $installed.Python
-        $selectedBackend = $installed.Backend
-        $profile = $installed.Profile
-        $requestedBackend = $installed.RequestedBackend
+    if (-not $selection) { return }
+    while ($selection) {
+        $selectedBackend = $selection.Backend
+        $profile = Get-BackendProfile $matrix $selection.ProfileKey
+        $script:SelectedAdapterName = if ($selectedBackend -eq 'cpu') { '' } else { $selection.Name }
+        $script:SelectedRuntimeChoice = $null
+        $script:ValidatedAccelerator = $null
+        Write-Step "$($selection.Name) ($($profile.display_name)) selected. / Wybrano urzadzenie."
+        if ($selectedBackend -eq 'cpu') {
+            Write-Step "CPU is used for this launch; generation can be slower. / Wybrano procesor; generowanie moze byc wolniejsze."
+        }
+        $modeSelection = Resolve-PythonMode $Mode $ModeWasExplicit $profile
+        if ($modeSelection.Mode -eq "Website") { return }
+        $selectedMode = $modeSelection.Mode
+        $systemPython = $modeSelection.SystemPython
+        New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+        $activeRoot = Get-EnvironmentRootForMode $selectedMode
+        $python = Get-EnvironmentPython $selectedMode $activeRoot
+        if ($BootstrapOnly) {
+            if (-not (Test-CompatiblePython $python $profile -ThrowOnTimeout)) {
+                $python = Install-PythonBootstrapTransaction $selectedMode $systemPython $profile $activeRoot
+            }
+
+            $selectedMode | Set-Content -LiteralPath $ModeFile -Encoding ASCII
+            Write-Host "Bootstrap test completed with $selectedMode Python: $python"
+            return
+        }
+
+        $gpuFailure = $null
+        try {
+            $ready = Test-Runtime $python $selectedBackend $profile $hardwareFingerprint $activeRoot -Quick:(-not $InstallOnly)
+        }
+        catch [OperationCanceledException] { return }
+        catch {
+            if (-not (Test-AcceleratorUnavailableError $_.Exception)) { throw }
+            # A matching PyTorch build which cannot reach its GPU is not a
+            # corrupt Python environment. Offer a choice before any install.
+            $ready = $false
+            $gpuFailure = $_.Exception
+        }
+        if (-not $ready) {
+            Show-LauncherConsole
+            if (-not $gpuFailure -and $script:LastRuntimeError) {
+                Write-Step "Runtime repair required: $script:LastRuntimeError"
+            }
+            try {
+                $installed = Install-WithRecoveryChoice $selectedMode $systemPython $requestedBackend $selectedBackend $matrix $hardwareFingerprint `
+                    -Selection $selection -Candidates $candidates -InitialFailure $gpuFailure
+            }
+            catch [OperationCanceledException] { return }
+            if ($installed.PSObject.Properties['NextSelection']) {
+                $selection = $installed.NextSelection
+                continue
+            }
+            $python = $installed.Python
+        }
+        break
     }
+
     $selectedMode | Set-Content -LiteralPath $ModeFile -Encoding ASCII
-    if ($BackendWasExplicit -or $requestedBackend -ne $initialRequestedBackend) {
-        Save-BackendPreference $requestedBackend
-    }
     if ($InstallOnly) {
         Write-Host "Runtime installation and validation completed successfully: $python"
         Write-Host "Backend: $($profile.display_name)"
         return
     }
+    $validatedDevice = if ($script:ValidatedAccelerator) { [string]$script:ValidatedAccelerator.device }
+        elseif ($selectedBackend -eq 'cpu') { 'cpu' }
+        else { throw 'The selected graphics device was not verified.' }
     Write-Host ""
-    Write-Step "Starting OmniVoice with $($profile.display_name) at http://127.0.0.1:7860"
+    Write-Step "Starting OmniVoice with $($profile.display_name) on $validatedDevice at http://127.0.0.1:7860"
     $env:OMNIVOICE_ACTIVE_BACKEND = $selectedBackend
-    $device = if ($selectedBackend -in @("cuda", "rocm")) { "cuda:0" }
-        elseif ($selectedBackend -eq "xpu") { "xpu:0" }
-        else { "cpu" }
-    Start-WebInterface $python $device
+    $env:OMNIVOICE_ACTIVE_DEVICE = $validatedDevice
+    Start-WebInterface $python $validatedDevice
 }
 
 function Invoke-Main {
     Set-Location -LiteralPath $ProjectRoot
     if ($SelfTest) { Invoke-SelfTest; return }
+    if ($HardwareOnly) { Invoke-LauncherSession -DetectOnly; return }
     $launcherLock = Enter-LauncherLock
     try { Invoke-LauncherSession }
     finally { $launcherLock.Dispose() }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated": "2026-09-09",
+  "updated": "2026-12-19",
   "profiles": {
     "cuda": {
       "display_name": "NVIDIA CUDA",
@@ -11,6 +11,25 @@
       "python_max_exclusive": "3.14",
       "windows_min_build": 10240,
       "index_url": "https://download.pytorch.org/whl/cu128",
+      "prerequisite_packages": [],
+      "packages": [
+        "torch==2.11.0",
+        "torchaudio==2.11.0"
+      ],
+      "supported_hardware_patterns": [
+        "NVIDIA"
+      ],
+      "experimental": false
+    },
+    "cuda_legacy": {
+      "display_name": "NVIDIA CUDA 12.6 (legacy)",
+      "torch_version": "2.11.0+cu126",
+      "torchaudio_version": "2.11.0+cu126",
+      "runtime_version": "CUDA 12.6",
+      "python_min": "3.10",
+      "python_max_exclusive": "3.14",
+      "windows_min_build": 10240,
+      "index_url": "https://download.pytorch.org/whl/cu126",
       "prerequisite_packages": [],
       "packages": [
         "torch==2.11.0",
@@ -42,14 +61,16 @@
         "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl"
       ],
       "supported_hardware_patterns": [
-        "Radeon RX 9070(?: XT)?",
-        "Radeon AI PRO R9700",
-        "Radeon RX 9060 XT",
-        "Radeon RX 7900 XTX",
-        "Radeon PRO W7900(?: Dual Slot)?",
-        "Radeon RX 7700",
-        "Radeon.*80(?:40|50|60)S",
-        "Radeon.*8(?:80|90)M",
+        "\\bRadeon RX 9070(?: XT)?(?: Graphics)?$",
+        "\\bRadeon AI PRO R9700(?: Graphics)?$",
+        "\\bRX[ -]*9060[ -]*XT\\b",
+        "\\bRadeon RX 7900 XTX(?: Graphics)?$",
+        "\\bRadeon PRO W7900(?: Dual Slot)?(?: Graphics)?$",
+        "\\bRadeon RX 7700(?: Graphics)?$",
+        "\\bRadeon\\s+80(?:40|50|60)\\s*S\\b",
+        "\\bRadeon\\s+8(?:80|90)\\s*M\\b"
+      ],
+      "integrated_processor_patterns": [
         "Ryzen AI Max\\+(?: PRO)? 395",
         "Ryzen AI Max(?: PRO)? 390",
         "Ryzen AI Max(?: PRO)? 385",

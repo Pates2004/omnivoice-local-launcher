@@ -48,7 +48,144 @@ $apu = @([pscustomobject]@{
     PNPDeviceID = "PCI\VEN_1002"
 })
 $inventory = Get-HardwareInventory $apu "AMD Ryzen AI MAX+ 395" $matrix
-Assert-Test ((Get-HardwareBackend $inventory $matrix 26100) -eq "rocm") "Radeon 8060S"
+Assert-Test ((Select-StartupAccelerator @(Get-EligibleAccelerators $inventory $matrix 26100) $matrix auto).Backend -eq "rocm") "Radeon 8060S"
+
+# Exercise the real chooser and route, stopping before any external install.
+& {
+    $cards = @(
+        [pscustomobject]@{Name='NVIDIA GeForce RTX 5070'; PNPDeviceID='PCI\VEN_10DE&DEV_0001'; ConfigManagerErrorCode=0},
+        [pscustomobject]@{Name='AMD Radeon(TM) RX 9060 XT'; PNPDeviceID='PCI\VEN_1002&DEV_0002'; ConfigManagerErrorCode=0},
+        [pscustomobject]@{Name='Intel Arc A770'; PNPDeviceID='PCI\VEN_8086&DEV_0003'; ConfigManagerErrorCode=0},
+        [pscustomobject]@{Name='Microsoft Basic Display Adapter'; PNPDeviceID='PCI\VEN_10DE&DEV_0004'; ConfigManagerErrorCode=43},
+        [pscustomobject]@{Name='AMD Radeon RX 9070 GRE'; PNPDeviceID='PCI\VEN_1002&DEV_0005'; ConfigManagerErrorCode=0},
+        [pscustomobject]@{Name='AMD Radeon RX 7700S'; PNPDeviceID='PCI\VEN_1002&DEV_0006'; ConfigManagerErrorCode=0}
+    )
+    $inventory = @(Get-HardwareInventory $cards 'Test CPU' $matrix)
+    $available = @(Get-EligibleAccelerators $inventory $matrix 26100)
+    Assert-Test (($available.Backend -join ',') -eq 'rocm,xpu,cuda') 'Show all eligible GPUs in name order, not vendor order'
+    $legacy = Get-HardwareInventory @([pscustomobject]@{
+        Name='NVIDIA Tesla V100'; PNPDeviceID='PCI\VEN_10DE&DEV_0007'
+    }) 'Test CPU' $matrix @{ 'NVIDIA Tesla V100' = [version]'7.0' }
+    Assert-Test ($legacy.ProfileKey -eq 'cuda_legacy') 'Known CUDA capability selects the applicable legacy build'
+    $kepler = Get-HardwareInventory @($cards[0]) 'Test CPU' $matrix @{ 'NVIDIA GeForce RTX 5070' = [version]'3.5' }
+    Assert-Test (-not $kepler.Supported) 'Known architecture outside pinned wheels is not offered'
+
+    $script:GpuFixtureMenuReads = 0
+    function Show-LauncherConsole {}
+    function Write-Host {}
+    function Read-Host { $script:GpuFixtureMenuReads++; return '2' }
+    $selected = Select-StartupAccelerator $available $matrix auto
+    Assert-Test ($selected.Backend -eq 'xpu' -and $script:GpuFixtureMenuReads -eq 1) 'User can select Intel in a mixed system'
+    $single = Select-StartupAccelerator @($available[0]) $matrix auto
+    Assert-Test ($single.Backend -eq 'rocm' -and $script:GpuFixtureMenuReads -eq 1) 'One GPU starts without a question'
+    Assert-Test ((Select-StartupAccelerator @() $matrix auto).Backend -eq 'cpu') 'No eligible GPU uses CPU'
+    Assert-Test ($null -eq (Select-StartupAccelerator $available $matrix auto -DetectOnly)) 'Hardware only does not choose on a mixed system'
+    Assert-Test ($script:GpuFixtureMenuReads -eq 1) 'Read-only diagnostics do not prompt'
+    try {
+        Select-StartupAccelerator @($available[0]) $matrix xpu | Out-Null
+        throw 'Missing GPU was accepted'
+    }
+    catch {
+        if ($_.Exception.Message -notlike '*No eligible GPU*') { throw }
+    }
+    function Read-Host { return '0' }
+    Assert-Test ($null -eq (Select-StartupAccelerator $available $matrix auto)) 'Cancelling does not choose CPU'
+
+    function Get-CimInstance { throw 'Synthetic CIM failure' }
+    function Get-WmiObject { throw 'Synthetic WMI failure' }
+    try {
+        Get-VideoControllers | Out-Null
+        throw 'Failed inventory was treated as no GPU'
+    }
+    catch {
+        if ($_.Exception.Message -notlike '*could not be read*') { throw }
+    }
+
+    $script:GpuFixtureInstalls = 0
+    function Install-RuntimeTransaction { $script:GpuFixtureInstalls++; throw 'Unexpected installation' }
+    function Read-Host { return '2' }
+    $failed = New-AcceleratorUnavailableError 'Synthetic temporary driver failure'
+    $recovery = Install-WithRecoveryChoice 'Portable' '' 'auto' 'rocm' $matrix 'test' -Selection $available[0] -Candidates $available -InitialFailure $failed
+    Assert-Test ($recovery.NextSelection.Backend -eq 'xpu') 'Probe failure can select an alternative GPU'
+    Assert-Test ($script:GpuFixtureInstalls -eq 0) 'Driver failure does not reinstall matching packages'
+    function Read-Host { return '4' }
+    $recovery = Install-WithRecoveryChoice 'Portable' '' 'auto' 'rocm' $matrix 'test' -Selection $available[0] -Candidates $available -InitialFailure $failed
+    Assert-Test ($recovery.NextSelection.Backend -eq 'cpu') 'CPU is the last recovery alternative'
+    Assert-Test ((Resolve-RequestedBackend $false 'Auto' '') -eq 'auto') 'CPU recovery does not change Auto'
+
+    $script:SelectedAdapterName = $available[0].Name
+    $script:SelectedRuntimeChoice = $null
+    $script:GpuFixtureProbes = 0
+    function Read-Host { return '2' }
+    function Invoke-TimedPythonProbe {
+        param($Python, [string[]]$Arguments)
+        $script:GpuFixtureProbes++
+        if ($Arguments -notcontains '--device') {
+            Assert-Test ($Arguments -contains '--choose-device') 'Probe gets the selected Windows adapter'
+            return [pscustomobject]@{ExitCode=1;Output=@('{"ok":false,"devices":[{"device":"cuda:0","name":"First"},{"device":"cuda:1","name":"Second"}]}');Errors=@()}
+        }
+        Assert-Test ($Arguments -contains 'cuda:1') 'Exact runtime choice is passed to tensor validation'
+        return [pscustomobject]@{ExitCode=0;Output=@('{"ok":true,"device":"cuda:1","name":"Second"}');Errors=@()}
+    }
+    try {
+        $probe = Invoke-AcceleratorProbe 'fixture-python' rocm $profile
+        Assert-Test ($probe.device -eq 'cuda:1' -and $script:GpuFixtureProbes -eq 2) 'Ambiguous name is resolved before any tensor is run'
+    }
+    finally {
+        $script:SelectedAdapterName = ''
+        $script:SelectedRuntimeChoice = $null
+        $script:ValidatedAccelerator = $null
+    }
+}
+
+& {
+    $Mode = 'Portable'
+    $ModeWasExplicit = $true
+    $BackendWasExplicit = $true
+    $Backend = 'Auto'
+    $BootstrapOnly = $false
+    $InstallOnly = $true
+    $script:GpuFixtureRecipes = @()
+    function Get-VideoControllers {
+        [pscustomobject]@{Name='NVIDIA GeForce RTX 5070'; PNPDeviceID='PCI\VEN_10DE&DEV_0001'}
+        [pscustomobject]@{Name='AMD Radeon RX 9060 XT'; PNPDeviceID='PCI\VEN_1002&DEV_0002'}
+    }
+    function Get-ProcessorName { 'Test CPU' }
+    function Get-NvidiaCapabilities { @{} }
+    function Read-Host { '1' } # Alphabetical first is AMD, not NVIDIA.
+    function Show-LauncherConsole {}
+    function Write-Host {}
+    function New-Item {}
+    function Set-Content {
+        param([string]$LiteralPath, [string]$Encoding, [Parameter(ValueFromPipeline)]$Value)
+        process { Assert-Test ($LiteralPath -eq $ModeFile) 'Only the Python mode may be persisted' }
+    }
+    function Test-HiddenLaunchReady { $false }
+    function Get-HideConsolePreference { $false }
+    function Resolve-PythonMode {
+        [pscustomobject]@{Mode='Portable';SystemPython=$null}
+    }
+    function Test-Runtime { $false }
+    function Install-RuntimeTransaction {
+        param($Mode,$System,$Requested,$Selected,$Profile,$Fingerprint)
+        $script:GpuFixtureRecipes += "$Selected|$($Profile.torch_version)"
+        'fake-python'
+    }
+    Invoke-LauncherSession
+    Assert-Test (($script:GpuFixtureRecipes -join ',') -eq 'rocm|2.9.1+rocm7.2.1') 'Only the chosen AMD profile reaches installation on a mixed system'
+    function Read-Host { '0' }
+    Invoke-LauncherSession
+    Assert-Test ($script:GpuFixtureRecipes.Count -eq 1) 'Cancelling mixed-device startup performs no install'
+    $Backend = 'XPU'
+    try {
+        Invoke-LauncherSession
+        throw 'Forced absent GPU was installed'
+    }
+    catch {
+        if ($_.Exception.Message -notlike '*No eligible GPU*') { throw }
+    }
+    Assert-Test ($script:GpuFixtureRecipes.Count -eq 1) 'An explicitly requested absent GPU performs no install'
+}
 Assert-Test (-not $profile.experimental) "ROCm is supported"
 Assert-Test (-not (Test-CompatiblePython "" $profile)) "Missing Python path"
 Assert-Test (-not (Test-ReadyMarkerData ([pscustomobject]@{}) "rocm" "h" "p" "v" $profile)) "Malformed marker"
@@ -193,7 +330,7 @@ Assert-Test (-not (Test-ReadyMarkerData ([pscustomobject]@{}) "rocm" "h" "p" "v"
     }
     Invoke-Main
     Assert-Test ((Get-Content -LiteralPath $ModeFile).Trim() -eq 'Portable') 'Successful Python choice saved'
-    Assert-Test ((Get-Content -LiteralPath $BackendFile).Trim() -eq 'cpu') 'Successful backend choice saved'
+    Assert-Test ((Get-Content -LiteralPath $BackendFile).Trim() -eq 'cuda') 'Successful launch does not persist a backend'
 }
 
 # stderr warnings must not override the structured probe result in PowerShell 5.1.

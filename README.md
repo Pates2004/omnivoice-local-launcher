@@ -17,20 +17,15 @@ runtime, validates it with a real tensor operation, and starts the web UI at
 The browser opens only after that server is ready, including when a first model
 download takes several minutes. `-NoBrowser` disables automatic opening.
 
-Automatic priority is:
-
-1. NVIDIA CUDA;
-2. AMD ROCm on hardware supported by the current native Windows ROCm profile;
-3. Intel XPU on Intel Arc graphics supported by PyTorch for Windows;
-4. CPU.
-
-ROCm uses PyTorch's normal `torch.cuda` API and the device name `cuda:0`.
-The installer never silently falls back from a failed GPU runtime to CPU. It
-shows the error and offers retry, an explicit CPU fallback, or abort.
+Auto chooses the only eligible GPU, asks which one to use if several are
+eligible, or uses CPU if none qualify. No vendor has priority. Only the selected
+PyTorch build is installed. Recognized older NVIDIA cards use CUDA 12.6; newer
+compatible cards use CUDA 12.8. ROCm uses the PyTorch `torch.cuda` API.
+The launcher validates the selected device with a tensor and attention test.
 
 ## First launch and isolation
 
-The launcher detects compatible 64-bit Python installations and offers:
+The launcher detects compatible x64 Python installations and offers:
 
 1. portable Python 3.12.10 in `env/` (recommended);
 2. a local `venv/` based on system Python.
@@ -161,12 +156,19 @@ start.bat -Backend XPU
 start.bat -Backend CPU
 ```
 
-The environment variable `OMNIVOICE_BACKEND` accepts the same values in
-lowercase. Selection priority is:
+The environment variable `OMNIVOICE_BACKEND` accepts the same values.
+`-Backend` wins over this variable. Both apply to the current launch only;
+previously saved backend choices no longer override Auto. If validation fails,
+you can retry, select another GPU, use CPU for this launch, or cancel. An
+unreadable Windows inventory does not trigger any installation.
 
-```text
--Backend > OMNIVOICE_BACKEND > saved launcher choice > automatic detection
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\launcher.ps1 -HardwareOnly
 ```
+
+`-HardwareOnly` lists the devices and drivers without changing any settings or
+installing a runtime. If the names from Windows and PyTorch cannot be matched
+unambiguously, normal startup asks for the device PyTorch should actually use.
 
 Backend package versions and supported-hardware patterns live in
 `installer_backends.json`. PyTorch is installed before the application and

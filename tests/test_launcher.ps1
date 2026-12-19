@@ -186,6 +186,66 @@ Assert-Test ((Select-StartupAccelerator @(Get-EligibleAccelerators $inventory $m
     }
     Assert-Test ($script:GpuFixtureRecipes.Count -eq 1) 'An explicitly requested absent GPU performs no install'
 }
+
+& {
+    $script:SelectedAdapterName = 'First Radeon'
+    $script:SelectedRuntimeChoice = $null
+    $script:GpuFixtureProbeCalls = 0
+    function Read-Host { '1' }
+    function Show-LauncherConsole {}
+    function Write-Host {}
+    function Invoke-TimedPythonProbe {
+        param($Python, [string[]]$Arguments)
+        $script:GpuFixtureProbeCalls++
+        if ($script:GpuFixtureProbeCalls -eq 1) {
+            Assert-Test ($Arguments -contains '--device-name=First Radeon') 'Start on the requested adapter'
+            return [pscustomobject]@{
+                ExitCode=1; Errors=@()
+                Output=@('{"ok":false,"error":"kernel failed","accelerator_unavailable":true,"failed_device":"cuda:0","alternatives":[{"device":"cuda:1","name":"Second Radeon"},{"device":"cuda:2","name":"Third Radeon"}]}')
+            }
+        }
+        if ($script:GpuFixtureProbeCalls -eq 2) {
+            Assert-Test ($Arguments -contains 'cuda:1') 'Alternate GPU stays in the same interpreter'
+            return [pscustomobject]@{
+                ExitCode=1; Errors=@()
+                Output=@('{"ok":false,"error":"also failed","accelerator_unavailable":true,"failed_device":"cuda:1","alternatives":[{"device":"cuda:0","name":"First Radeon"},{"device":"cuda:2","name":"Third Radeon"}]}')
+            }
+        }
+        Assert-Test ($Arguments -contains 'cuda:2') 'Do not offer an already failed runtime device'
+        return [pscustomobject]@{ExitCode=0;Output=@('{"ok":true,"device":"cuda:2","name":"Third Radeon"}');Errors=@()}
+    }
+    try {
+        $result = Invoke-AcceleratorProbe 'fixture-python' rocm $profile
+        Assert-Test ($script:GpuFixtureProbeCalls -eq 3 -and $result.device -eq 'cuda:2') 'GPU alternatives are tried explicitly before leaving the same runtime'
+        $script:GpuFixtureProbeCalls = 0
+        $script:SelectedRuntimeChoice = $null
+        function Read-Host { '0' }
+        try {
+            Invoke-AcceleratorProbe 'fixture-python' rocm $profile | Out-Null
+            throw 'Cancelling alternate-device selection discarded the real failure'
+        }
+        catch {
+            Assert-Test (Test-AcceleratorUnavailableError $_.Exception) 'Declining an alternate returns the real GPU error to the recovery menu'
+        }
+        Assert-Test ($script:GpuFixtureProbeCalls -eq 1) 'No device is silently picked after cancellation'
+    }
+    finally {
+        $script:SelectedAdapterName = ''
+        $script:SelectedRuntimeChoice = $null
+        $script:ValidatedAccelerator = $null
+    }
+}
+
+& {
+    $script:FirstRunMenuCalls = 0
+    function Read-Host { $script:FirstRunMenuCalls++; return '' }
+    function Show-LauncherConsole {}
+    function Write-Host {}
+    function Start-Process { throw 'Cancelling setup must not open a browser' }
+    Assert-Test ((Select-FirstRunMode '' $profile) -eq 'Cancelled') 'First-run Python setup accepts cancellation when no compatible system Python was found'
+    Assert-Test ((Select-FirstRunMode 'test-python' $profile) -eq 'Cancelled') 'First-run Python setup can be cancelled even with a compatible system Python'
+    Assert-Test ($script:FirstRunMenuCalls -eq 2) 'Closed input is not a repeated first-run prompt'
+}
 Assert-Test (-not $profile.experimental) "ROCm is supported"
 Assert-Test (-not (Test-CompatiblePython "" $profile)) "Missing Python path"
 Assert-Test (-not (Test-ReadyMarkerData ([pscustomobject]@{}) "rocm" "h" "p" "v" $profile)) "Malformed marker"

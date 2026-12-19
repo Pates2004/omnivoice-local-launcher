@@ -813,7 +813,7 @@ function New-CpuAccelerator {
     return [pscustomobject]@{ Name='CPU'; Backend='cpu'; ProfileKey='cpu'; PNPDeviceID='' }
 }
 
-function Read-AcceleratorMenuIndex {
+function Read-LauncherMenuIndex {
     param([string]$Prompt, [int]$Count)
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         $answer = Read-Host $Prompt
@@ -827,6 +827,18 @@ function Read-AcceleratorMenuIndex {
     return -1
 }
 
+function Read-LauncherOptions {
+    param([string]$Details, [string[]]$Labels, [switch]$DetectOnly)
+
+    if (-not $DetectOnly) { Show-LauncherConsole }
+    Write-Host $Details
+    for ($index = 0; $index -lt $Labels.Count; $index++) {
+        Write-Host "[$($index+1)] $($Labels[$index])"
+    }
+    if ($DetectOnly) { return -1 }
+    return Read-LauncherMenuIndex 'Number, or 0 to cancel / Numer lub 0, aby anulowac' $Labels.Count
+}
+
 function Select-StartupAccelerator {
     param([object[]]$Candidates, [object]$Matrix, [string]$RequestedBackend, [switch]$DetectOnly)
     if ($RequestedBackend -eq 'cpu') { return New-CpuAccelerator }
@@ -836,18 +848,14 @@ function Select-StartupAccelerator {
         throw "No eligible GPU for $RequestedBackend was detected. No packages were installed. / Nie wykryto pasujacej karty."
     }
     if ($options.Count -eq 1) { return $options[0] }
-    Show-LauncherConsole
-    Write-Host 'Choose a graphics device / Wybierz karte graficzna:'
-    for ($index = 0; $index -lt $options.Count; $index++) {
-        $option = $options[$index]
+    $labels = @(foreach ($option in $options) {
         $profile = Get-BackendProfile $Matrix $option.ProfileKey
         $instance = if (@($options | Where-Object { $_.Name -eq $option.Name }).Count -gt 1) {
             " - $($option.PNPDeviceID)"
         } else { '' }
-        Write-Host "[$($index+1)] $($option.Name) ($($profile.display_name))$instance"
-    }
-    if ($DetectOnly) { return $null }
-    $choice = Read-AcceleratorMenuIndex 'Number, or 0 to cancel / Numer lub 0, aby anulowac' $options.Count
+        "$($option.Name) ($($profile.display_name))$instance"
+    })
+    $choice = Read-LauncherOptions 'Choose a graphics device / Wybierz karte graficzna:' $labels -DetectOnly:$DetectOnly
     if ($choice -lt 0) { return $null }
     return $options[$choice]
 }
@@ -975,30 +983,26 @@ function Get-EnvironmentPython {
 
 function Select-FirstRunMode {
     param([string]$SystemPython, [object]$Profile)
-    Write-Host ""
     if ($SystemPython) {
-        Write-Host "A compatible system Python was found: $SystemPython"
-        Write-Host "Znaleziono zgodnego Pythona systemowego: $SystemPython"
-        Write-Host "[1] Portable Python inside OmniVoice (recommended)"
-        Write-Host "    Wlasny Python wewnatrz OmniVoice (zalecane)"
-        Write-Host "[2] Local venv based on the system Python"
-        Write-Host "    Lokalne venv oparte na Pythonie systemowym"
-        do { $answer = Read-Host "Choice / Wybor [1-2]" } while ($answer -notin @("1", "2"))
-        if ($answer -eq "2") { return "System" }
-        return "Portable"
+        $choice = Read-LauncherOptions "Compatible system Python / Zgodny Python systemowy: $SystemPython" @(
+            'Portable Python inside OmniVoice (recommended) / Wlasny Python w folderze programu (zalecany)',
+            'Local venv based on the system Python / Lokalne venv oparte na Pythonie systemowym'
+        )
+        if ($choice -lt 0) { return 'Cancelled' }
+        if ($choice -eq 1) { return 'System' }
+        return 'Portable'
     }
-    Write-Host "No compatible system Python was found for $($Profile.display_name)."
-    Write-Host "Nie znaleziono zgodnego Pythona systemowego dla $($Profile.display_name)."
-    Write-Host "[1] Download portable Python $PythonVersion for OmniVoice (recommended)"
-    Write-Host "    Pobierz wlasnego Pythona $PythonVersion dla OmniVoice (zalecane)"
-    Write-Host "[2] Open the official Python download page and exit"
-    Write-Host "    Otworz oficjalna strone Pythona i zakoncz"
-    do { $answer = Read-Host "Choice / Wybor [1-2]" } while ($answer -notin @("1", "2"))
-    if ($answer -eq "2") {
+
+    $choice = Read-LauncherOptions "No compatible system Python for $($Profile.display_name). / Brak zgodnego Pythona systemowego." @(
+        "Download portable Python $PythonVersion / Pobierz przenosnego Pythona $PythonVersion",
+        'Open the official Python download page and exit / Otworz oficjalna strone pobierania i zakoncz'
+    )
+    if ($choice -lt 0) { return 'Cancelled' }
+    if ($choice -eq 1) {
         Start-Process "https://www.python.org/downloads/windows/"
-        return "Website"
+        return 'Website'
     }
-    return "Portable"
+    return 'Portable'
 }
 
 function Resolve-PythonMode {
@@ -1259,9 +1263,10 @@ function Invoke-AcceleratorProbe {
             '--torchaudio-version', [string]$Profile.torchaudio_version)
     }
     $previousErrorAction = $ErrorActionPreference
+    $failedDevices = @{}
     try {
         $ErrorActionPreference = 'Continue'
-        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        for ($attempt = 0; $attempt -lt 32; $attempt++) {
             $arguments = @($baseArguments)
             if ($ExpectedBackend -ne 'cpu' -and $script:SelectedAdapterName) {
                 $arguments += '--choose-device'
@@ -1288,18 +1293,28 @@ function Invoke-AcceleratorProbe {
                 $script:ValidatedAccelerator = $result
                 return $result
             }
-            if ($result.PSObject.Properties['devices']) {
-                $devices = @($result.devices)
-                Show-LauncherConsole
-                Write-Host "Windows selection / Wybor z Windows: $script:SelectedAdapterName"
-                Write-Host 'Choose the exact device visible in PyTorch / Wybierz urzadzenie widoczne w PyTorch:'
-                for ($index = 0; $index -lt $devices.Count; $index++) {
-                    Write-Host "[$($index+1)] $($devices[$index].name) ($($devices[$index].device))"
+            $failedThisAttempt = $result.PSObject.Properties['failed_device']
+            if ($failedThisAttempt -and $failedThisAttempt.Value) {
+                $failedDevices[[string]$failedThisAttempt.Value] = $true
+            }
+            $ambiguous = $null -ne $result.PSObject.Properties['devices']
+            $choices = if ($ambiguous) { $result.devices }
+                elseif ($result.PSObject.Properties['alternatives']) { $result.alternatives }
+                else { @() }
+            $devices = @($choices | Where-Object { $_ -and -not $failedDevices.ContainsKey([string]$_.device) })
+            if ($devices.Count -gt 0) {
+                $details = if ($ambiguous) {
+                    "Windows selection / Wybor z Windows: $script:SelectedAdapterName"
+                } else {
+                    "GPU validation failed / Test GPU nie przeszedl: $($result.error)"
                 }
-                $choice = Read-AcceleratorMenuIndex 'Number, or 0 to cancel / Numer lub 0, aby anulowac' $devices.Count
-                if ($choice -lt 0) { throw (New-Object OperationCanceledException('GPU selection cancelled. / Wybor GPU anulowano.')) }
-                $script:SelectedRuntimeChoice = $devices[$choice]
-                continue
+                $labels = @($devices | ForEach-Object { "$($_.name) ($($_.device))" })
+                $choice = Read-LauncherOptions $details $labels
+                if ($choice -ge 0) {
+                    $script:SelectedRuntimeChoice = $devices[$choice]
+                    continue
+                }
+                if ($ambiguous) { throw (New-Object OperationCanceledException('GPU selection cancelled. / Wybor GPU anulowano.')) }
             }
             if ($result.PSObject.Properties['accelerator_unavailable'] -and $result.accelerator_unavailable) {
                 throw (New-AcceleratorUnavailableError "GPU validation failed: $($result.error)")
@@ -1741,10 +1756,6 @@ function Install-WithRecoveryChoice {
             (Test-RuntimeInUseError $_.Exception) -or (Test-UnsafeLauncherPathError $_.Exception) -or
             (Test-ProbeTimeoutError $_.Exception) -or (Test-PipConfigurationError $_.Exception)) { throw }
         $details = $_.Exception.Message
-        Show-LauncherConsole
-        Write-Host ""
-        Write-Host "[ERROR] $($profile.display_name) could not be activated / Nie uruchomiono akceleracji." -ForegroundColor Red
-        Write-Host $details -ForegroundColor DarkYellow
         # The outer loop rechecks the chosen environment before installing.
         # Neither declining nor running on CPU writes a default backend.
         $options = @()
@@ -1752,13 +1763,13 @@ function Install-WithRecoveryChoice {
             $options += $Selection
             $options += @($Candidates | Where-Object { $_ -and -not [object]::ReferenceEquals($_, $Selection) })
         }
-        for ($index = 0; $index -lt $options.Count; $index++) {
+        $labels = @(for ($index = 0; $index -lt $options.Count; $index++) {
             $label = if ($index -eq 0) { 'Retry / Ponow' } else { 'Use / Uzyj' }
             $alternative = Get-BackendProfile $Matrix $options[$index].ProfileKey
-            Write-Host "[$($index+1)] $label $($options[$index].Name) ($($alternative.display_name))"
-        }
-        Write-Host "[$($options.Count+1)] Use CPU for this launch / Uzyj CPU przy tym uruchomieniu"
-        $choice = Read-AcceleratorMenuIndex 'Number, or 0 to cancel / Numer lub 0, aby anulowac' ($options.Count+1)
+            "$label $($options[$index].Name) ($($alternative.display_name))"
+        })
+        $labels += 'Use CPU for this launch / Uzyj CPU przy tym uruchomieniu'
+        $choice = Read-LauncherOptions "GPU validation failed / Test GPU nie przeszedl: $($profile.display_name). $details" $labels
         if ($choice -lt 0) { throw (New-Object OperationCanceledException('GPU recovery cancelled. / Wybor GPU anulowano.')) }
         $next = if ($choice -eq $options.Count) { New-CpuAccelerator } else { $options[$choice] }
         return [pscustomobject]@{ NextSelection = $next }
@@ -1901,7 +1912,7 @@ function Invoke-LauncherSession {
             Write-Step "CPU is used for this launch; generation can be slower. / Wybrano procesor; generowanie moze byc wolniejsze."
         }
         $modeSelection = Resolve-PythonMode $Mode $ModeWasExplicit $profile
-        if ($modeSelection.Mode -eq "Website") { return }
+        if ($modeSelection.Mode -in @("Website", "Cancelled")) { return }
         $selectedMode = $modeSelection.Mode
         $systemPython = $modeSelection.SystemPython
         New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null

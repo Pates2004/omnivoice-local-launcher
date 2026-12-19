@@ -113,6 +113,35 @@ def test_intel_selection_uses_the_second_device_in_pytorch_if_requested():
         validate_accelerator("xpu", torch, choose_device=True)
 
 
+def test_failed_xpu_driver_query_does_not_hide_a_working_second_device():
+    torch = FakeTorch(xpu=True)
+    torch.xpu.device_count = lambda: 2
+
+    def faulty_first(index):
+        if index == 0:
+            raise RuntimeError("First device failed during discovery")
+        return "Second Arc"
+
+    torch.xpu.get_device_name = faulty_first
+    result = validate_accelerator("xpu", torch, choose_device=True, name="Second Arc")
+    assert result.device == "xpu:1"
+
+
+def test_failed_tensor_reports_same_runtime_alternatives_without_choosing_for_user():
+    torch = FakeTorch(cuda="12.8")
+    torch.cuda.device_count = lambda: 2
+    torch.cuda.get_device_name = ["First GeForce", "Second GeForce"].__getitem__
+
+    def failing_tensor(*_args, **_kwargs):
+        raise RuntimeError("Kernel launch failed")
+
+    torch.randn = failing_tensor
+    with pytest.raises(AcceleratorUnavailable, match="Kernel launch failed") as killed:
+        validate_accelerator("cuda", torch, choose_device=True, name="First GeForce")
+    assert killed.value.failed_device == "cuda:0"
+    assert killed.value.alternatives == [{"device": "cuda:1", "name": "Second GeForce"}]
+
+
 def test_backend_matrix_is_complete_and_pyproject_is_backend_neutral():
     matrix = json.loads((ROOT / "installer_backends.json").read_text(encoding="utf-8"))
     assert set(matrix["profiles"]) == {"cuda", "cuda_legacy", "rocm", "xpu", "cpu"}

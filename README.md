@@ -159,8 +159,10 @@ start.bat -Backend CPU
 The environment variable `OMNIVOICE_BACKEND` accepts the same values.
 `-Backend` wins over this variable. Both apply to the current launch only;
 previously saved backend choices no longer override Auto. If validation fails,
-you can retry, select another GPU, use CPU for this launch, or cancel. An
-unreadable Windows inventory does not trigger any installation.
+you can retry, select another GPU, use CPU for this launch, or cancel. Another
+device supported by the same PyTorch build can be tried without reinstalling.
+An unreadable Windows inventory does not trigger any installation. Entering
+`0` or leaving the choice empty cancels the device or Python setup menu.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\launcher.ps1 -HardwareOnly

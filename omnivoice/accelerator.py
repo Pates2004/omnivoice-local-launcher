@@ -32,6 +32,11 @@ class AcceleratorInfo:
 class AcceleratorUnavailable(RuntimeError):
     """The selected build is installed but its GPU cannot run the workload."""
 
+    def __init__(self, message, *, failed_device=None, alternatives=()):
+        super().__init__(message)
+        self.failed_device = failed_device
+        self.alternatives = alternatives
+
 
 class DeviceChoiceRequired(AcceleratorUnavailable):
     def __init__(self, devices):
@@ -52,13 +57,17 @@ def _version_attribute(torch_module, name: str) -> str | None:
     return str(value) if value is not None else None
 
 
-def _xpu_name(torch_module, index=0) -> str:
+def _xpu_name(torch_module, index=0, *, require_identity=False) -> str:
     try:
         return str(torch_module.xpu.get_device_name(index))
-    except (AttributeError, RuntimeError):
+    except (AttributeError, RuntimeError) as original:
         try:
             return str(torch_module.xpu.get_device_properties(index).name)
-        except (AttributeError, RuntimeError):
+        except (AttributeError, RuntimeError) as fallback:
+            if require_identity:
+                if isinstance(original, RuntimeError) and isinstance(fallback, AttributeError):
+                    raise original from None
+                raise
             return "Intel GPU"
 
 
@@ -140,16 +149,26 @@ def _choose_device(torch_module, backend, name, device):
     api = getattr(torch_module, kind, None)
     if api is None or not api.is_available():
         raise AcceleratorUnavailable(f"No {backend} device is visible to PyTorch.")
-    devices = [
-        {
-            "device": f"{kind}:{index}",
-            "name": _xpu_name(torch_module, index)
-            if kind == "xpu"
-            else str(api.get_device_name(index)),
-        }
-        for index in range(api.device_count())
-    ]
+    devices = []
+    failures = []
+    for index in range(api.device_count()):
+        ordinal = f"{kind}:{index}"
+        try:
+            label = (
+                _xpu_name(torch_module, index, require_identity=True)
+                if kind == "xpu"
+                else str(api.get_device_name(index))
+            )
+        except (RuntimeError, AssertionError, AttributeError) as exc:
+            # A broken adapter need not hide the rest of the device list.
+            failures.append(f"{ordinal}: {exc}")
+            continue
+        devices.append({"device": ordinal, "name": label})
     if not devices:
+        if failures:
+            raise AcceleratorUnavailable(
+                f"Could not identify any {backend} device: {'; '.join(failures)}"
+            )
         raise AcceleratorUnavailable(f"No {backend} device is visible to PyTorch.")
     if device:
         # A remembered index can be reused only for the same runtime name.
@@ -165,7 +184,7 @@ def _choose_device(torch_module, backend, name, device):
         matches = devices
     if len(matches) != 1:
         raise DeviceChoiceRequired(devices)
-    return matches[0]["device"]
+    return matches[0]["device"], devices
 
 
 def validate_accelerator(
@@ -199,9 +218,10 @@ def validate_accelerator(
     ):
         raise RuntimeError("The installed PyTorch build is not CPU-only.")
 
+    devices = []
     try:
         if expected_backend != "cpu" and choose_device:
-            device = _choose_device(torch_module, expected_backend, name, device)
+            device, devices = _choose_device(torch_module, expected_backend, name, device)
         detected = detect_accelerator(torch_module, device)
         if detected.backend != expected_backend:
             raise AcceleratorUnavailable(
@@ -227,10 +247,15 @@ def validate_accelerator(
             attention = torch_module.nn.functional.scaled_dot_product_attention(q, q, q)
             if not bool(torch_module.isfinite(attention).all().item()):
                 raise RuntimeError("The SDPA smoke test produced non-finite values.")
-    except RuntimeError as exc:
-        if expected_backend == "cpu" or isinstance(exc, AcceleratorUnavailable):
+    except (RuntimeError, AssertionError) as exc:
+        if expected_backend == "cpu" or isinstance(exc, DeviceChoiceRequired):
             raise
-        raise AcceleratorUnavailable(str(exc)) from exc
+        if not devices and isinstance(exc, AcceleratorUnavailable):
+            raise
+        alternatives = [item for item in devices if item["device"] != device]
+        raise AcceleratorUnavailable(
+            str(exc), failed_device=device, alternatives=alternatives
+        ) from exc
     return detected
 
 
@@ -381,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
             payload["devices"] = exc.devices
         elif isinstance(exc, AcceleratorUnavailable):
             payload["accelerator_unavailable"] = True
+            payload["failed_device"] = exc.failed_device
+            payload["alternatives"] = exc.alternatives
         if args.json:
             # PowerShell 5.1 decodes native stdout using a legacy code page.
             print(json.dumps(payload, ensure_ascii=True))
